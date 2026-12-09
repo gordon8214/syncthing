@@ -12,6 +12,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -373,25 +375,40 @@ func TestTrashcanCleanKeepsWhatARestoreDisplaced(t *testing.T) {
 // A version from another type of versioner has the time of the file, which
 // says nothing about when it was archived
 func TestTrashcanCleanGoesByTheTagOfAVersion(t *testing.T) {
-	versioner, _, versionsFs := trashcanForRestoring(t)
-	longAgo := time.Now().Add(-60 * 24 * time.Hour)
-	recent := TagFilename("recent.txt", time.Now().Format(TimeFormat))
-	expired := TagFilename("expired.txt", longAgo.Format(TimeFormat))
-	for _, name := range []string{recent, expired} {
-		writeFile(t, versionsFs, name, "content")
-		if err := versionsFs.Chtimes(name, longAgo, longAgo); err != nil {
-			t.Fatal(err)
-		}
-	}
+	const content = "content"
+	for _, tc := range []struct {
+		name string
+		days int
+		size int64
+	}{
+		{name: "age limit", days: 30},
+		{name: "size limit", size: int64(len(content))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			versioner, _, versionsFs := trashcanForRestoring(t)
+			v := versioner.(*trashcan)
+			v.cleanoutDays = tc.days
+			v.maxSize = tc.size
+			longAgo := time.Now().Add(-60 * 24 * time.Hour)
+			recent := TagFilename("a-recent.txt", time.Now().Format(TimeFormat))
+			expired := TagFilename("z-expired.txt", longAgo.Format(TimeFormat))
+			for _, name := range []string{recent, expired} {
+				writeFile(t, versionsFs, name, content)
+				if err := versionsFs.Chtimes(name, longAgo, longAgo); err != nil {
+					t.Fatal(err)
+				}
+			}
 
-	if err := versioner.Clean(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := versionsFs.Lstat(recent); err != nil {
-		t.Errorf("a version archived just now is gone: %v", err)
-	}
-	if _, err := versionsFs.Lstat(expired); !fs.IsNotExist(err) {
-		t.Errorf("an old version is still there: %v", err)
+			if err := v.Clean(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := versionsFs.Lstat(recent); err != nil {
+				t.Errorf("a version archived just now is gone: %v", err)
+			}
+			if _, err := versionsFs.Lstat(expired); !fs.IsNotExist(err) {
+				t.Errorf("an old version is still there: %v", err)
+			}
+		})
 	}
 }
 
@@ -441,5 +458,64 @@ func TestPlatformHistoryPaths(t *testing.T) {
 		if got := IsPlatformHistoryPath(filepath.FromSlash(name)); got != want {
 			t.Errorf("%s: got %v", name, got)
 		}
+	}
+}
+
+func TestTrashcanCleanMaxSize(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		maxSize int
+		days    int
+		want    []string
+	}{
+		// Each file is four bytes, and archived 10/6/2 days ago.
+		{"unlimited", 0, 0, []string{"old/file", "middle", "new"}},
+		{"size only", 8, 0, []string{"middle", "new"}},
+		{"exact limit", 12, 0, []string{"old/file", "middle", "new"}},
+		{"smaller than one file", 3, 0, nil},
+		{"age and size", 4, 7, []string{"new"}},
+		{"age first", 8, 7, []string{"middle", "new"}},
+		{"invalid limit", -1, 0, []string{"old/file", "middle", "new"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.FolderConfiguration{
+				FilesystemType: config.FilesystemTypeBasic,
+				Path:           t.TempDir(),
+				Versioning:     config.VersioningConfiguration{Params: map[string]string{"maxSize": strconv.Itoa(tc.maxSize), "cleanoutDays": strconv.Itoa(tc.days)}},
+			}
+			v := newTrashcan(cfg).(*trashcan)
+			if err := v.versionsFs.MkdirAll("old", 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			for i, name := range []string{"old/file", "middle", "new"} {
+				writeFile(t, v.versionsFs, name, "1234")
+				stamp := time.Now().Add(-time.Duration(10-i*4) * 24 * time.Hour)
+				if err := v.versionsFs.Chtimes(name, stamp, stamp); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			if err := v.Clean(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+
+			for _, name := range []string{"old/file", "middle", "new"} {
+				want := slices.Contains(tc.want, name)
+				_, err := v.versionsFs.Lstat(name)
+				if want && err != nil {
+					t.Errorf("expected %s to remain: %v", name, err)
+				}
+				if !want && !fs.IsNotExist(err) {
+					t.Errorf("expected %s to be removed: %v", name, err)
+				}
+			}
+
+			if !slices.Contains(tc.want, "old/file") {
+				if _, err := v.versionsFs.Lstat("old"); !fs.IsNotExist(err) {
+					t.Errorf("expected empty directory removed: %v", err)
+				}
+			}
+		})
 	}
 }

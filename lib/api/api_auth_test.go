@@ -153,6 +153,17 @@ func TestTokenManager(t *testing.T) {
 	if tm.Check(t3) {
 		t.Errorf("token %q should be invalid", t3)
 	}
+
+	// The token should become invalid after consuming it
+	if !tm.Consume(t1) {
+		t.Errorf("token %q should be valid", t3)
+	}
+	if tm.Check(t1) {
+		t.Errorf("token %q should be invalid", t3)
+	}
+	if tm.Consume(t1) {
+		t.Errorf("token %q should be invalid", t3)
+	}
 }
 
 func TestTokenManagerNoExpiry(t *testing.T) {
@@ -379,6 +390,23 @@ func sessionStatus(t *testing.T, baseURL string, cookies []*http.Cookie) int {
 	resp := httpGet(baseURL+"/meta.js", "", "", "", "", cookies, t)
 	resp.Body.Close()
 	return resp.StatusCode
+}
+
+func TestTokenManagerNoDB(t *testing.T) {
+	t.Parallel()
+
+	clock := &mockClock{now: time.Now()}
+	tm := newTokenManager("testTokensNoDB", nil, 24*time.Hour, 3)
+	tm.timeNow = clock.Now
+
+	token := tm.New()
+	if !tm.Check(token) {
+		t.Errorf("token %q should be valid", token)
+	}
+	clock.wind(25 * time.Hour)
+	if tm.Check(token) {
+		t.Errorf("token %q should be invalid", token)
+	}
 }
 
 func TestSessionCookieMaxAgeNoExpiry(t *testing.T) {

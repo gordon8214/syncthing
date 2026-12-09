@@ -214,53 +214,31 @@ func benchmarkIndexUpdate(b *testing.B, nfiles, nufiles int) {
 	b.ReportAllocs()
 }
 
-func BenchmarkRequestOut(b *testing.B) {
-	m := setupModel(b, defaultCfgWrapper)
-	defer cleanupModel(m)
-
-	const n = 1000
-	files := genFiles(n)
-
-	fc := newFakeConnection(device1, m)
-	for _, f := range files {
-		fc.addFile(f.Name, 0o644, protocol.FileInfoTypeFile, []byte("some data to return"))
-	}
-	m.AddConnection(fc, protocol.Hello{})
-	must(b, m.Index(device1Conn, &protocol.Index{Folder: "default", Files: files}))
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		data, err := m.RequestGlobal(b.Context(), device1, "default", files[i%n].Name, 0, 0, 32, nil, false)
-		if err != nil {
-			b.Error(err)
-		}
-		if data == nil {
-			b.Error("nil data")
-		}
-	}
-}
-
 func BenchmarkRequestInSingleFile(b *testing.B) {
-	w, cancel := newConfigWrapper(defaultCfg)
-	defer cancel()
-	ffs := w.FolderList()[0].Filesystem()
+	w, fcfg := newDefaultCfgWrapper(b)
+	ffs := fcfg.Filesystem()
 	m := setupModel(b, w)
 	defer cleanupModel(m)
 
-	buf := make([]byte, 128<<10)
+	const (
+		dir  = "request/for/a/file/in/a/couple/of/dirs"
+		name = dir + "/128k"
+		size = 128 << 10
+	)
+	buf := make([]byte, size)
 	srand.Read(buf)
-	must(b, ffs.MkdirAll("request/for/a/file/in/a/couple/of/dirs", 0o755))
-	writeFile(b, ffs, "request/for/a/file/in/a/couple/of/dirs/128k", buf)
+	must(b, ffs.MkdirAll(dir, 0o755))
+	writeFile(b, ffs, name, buf)
+	hash := sha256.Sum256(buf)
 
-	b.ResetTimer()
-
-	for i := 0; i < b.N; i++ {
-		if _, err := m.Request(device1Conn, &protocol.Request{Folder: "default", Name: "request/for/a/file/in/a/couple/of/dirs/128k", Size: 128 << 10}); err != nil {
-			b.Error(err)
+	b.SetBytes(size)
+	for b.Loop() {
+		res, err := m.Request(device1Conn, &protocol.Request{Folder: fcfg.ID, Name: name, Size: size, Hash: hash[:]})
+		if err != nil {
+			b.Fatal(err)
 		}
+		res.Close()
 	}
-
-	b.SetBytes(128 << 10)
 }
 
 func TestDeviceRename(t *testing.T) {
@@ -1103,6 +1081,21 @@ func TestAutoAcceptRejected(t *testing.T) {
 
 	if cfg, ok := m.cfg.Folder(id); ok && cfg.SharedWith(device1) {
 		t.Error("unexpected shared", id)
+	}
+}
+
+func TestAutoAcceptIgnoredFolder(t *testing.T) {
+	// Nothing happens if the folder is ignored for the device
+	id := srand.String(8)
+	tcfg := defaultAutoAcceptCfg.Copy()
+	tcfg.Devices[1].IgnoredFolders = []config.ObservedFolder{{ID: id}}
+	m, cancel := newState(t, tcfg)
+	defer cleanupModel(m)
+	defer cancel()
+	m.ClusterConfig(device1Conn, createClusterConfig(device1, id))
+
+	if _, ok := m.cfg.Folder(id); ok {
+		t.Error("unexpected folder", id)
 	}
 }
 

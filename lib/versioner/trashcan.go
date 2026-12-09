@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"time"
 
 	"github.com/syncthing/syncthing/lib/config"
@@ -27,13 +28,17 @@ type trashcan struct {
 	folderFs        fs.Filesystem
 	versionsFs      fs.Filesystem
 	cleanoutDays    int
+	maxSize         int64
 	copyRangeMethod fs.CopyRangeMethod
 }
 
 func newTrashcan(cfg config.FolderConfiguration) Versioner {
 	cleanoutDays := parseCleanoutDays(cfg.Versioning.Params["cleanoutDays"])
 
+	maxSize, _ := strconv.ParseInt(cfg.Versioning.Params["maxSize"], 10, 64)
+
 	s := &trashcan{
+		maxSize:         maxSize,
 		folderFs:        cfg.Filesystem(),
 		versionsFs:      versionerFsFromFolderCfg(cfg),
 		cleanoutDays:    cleanoutDays,
@@ -57,51 +62,9 @@ func (t *trashcan) String() string {
 }
 
 func (t *trashcan) Clean(ctx context.Context) error {
-	if t.cleanoutDays <= 0 {
-		return nil
-	}
-
-	if _, err := t.versionsFs.Lstat("."); fs.IsNotExist(err) {
-		return nil
-	}
-
-	cutoff := time.Now().Add(time.Duration(-24*t.cleanoutDays) * time.Hour)
-	dirTracker := make(emptyDirTracker)
-
-	walkFn := func(path string, info fs.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-		}
-
-		if info.IsDir() && !info.IsSymlink() {
-			dirTracker.addDir(path)
-			return nil
-		}
-
-		if archivedAt(path, info).Before(cutoff) {
-			// The file is too old; remove it.
-			err = t.versionsFs.Remove(path)
-		} else {
-			// Keep this file, and remember it so we don't unnecessarily try
-			// to remove this directory.
-			dirTracker.addFile(path)
-		}
-		return err
-	}
-
-	if err := t.versionsFs.Walk(".", walkFn); err != nil {
-		return err
-	}
-
-	dirTracker.deleteEmptyDirs(t.versionsFs)
-
-	return nil
+	return cleanByAgeAndSize(ctx, t.versionsFs, t.cleanoutDays, t.maxSize, func(path string, info fs.FileInfo) (time.Time, bool) {
+		return archivedAt(path, info), true
+	})
 }
 
 func (t *trashcan) GetVersions() (map[string][]FileVersion, error) {
