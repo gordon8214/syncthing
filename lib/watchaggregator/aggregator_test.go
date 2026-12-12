@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/syncthing/syncthing/lib/build"
@@ -176,6 +177,58 @@ func TestAggregate(t *testing.T) {
 		}
 	}
 	compareBatchToExpectedDirect(t, getEventPaths(a.root, ".", a), []string{"."})
+}
+
+func TestDirectoryCollapseDoesNotDelayRenames(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		folder := defaultFolderCfg.Copy()
+		folder.FSWatcherDelayS = 10
+		a := newAggregator(t.Context(), folder)
+		a.notifyTimer = time.NewTimer(a.notifyDelay)
+		defer a.notifyTimer.Stop()
+
+		// A parent scan replaces both children. On macOS a move into the
+		// watched folder can then arrive as a removal at its destination.
+		for _, name := range []string{"parent/a", "parent/sub/b", "parent"} {
+			a.newEvent(fs.Event{Name: name, Type: fs.NonRemove}, nil)
+		}
+		a.newEvent(fs.Event{Name: "moved.jpeg", Type: fs.Remove}, nil)
+		out := make(chan []string, 2)
+		<-a.notifyTimer.C
+		a.actOnTimer(out)
+		synctest.Wait()
+		if len(out) != 2 {
+			t.Fatalf("expected parent and rename in the first scan cycle, got %d batches, remaining counts %+v", len(out), a.counts)
+		}
+		compareBatchToExpectedDirect(t, <-out, []string{"parent"})
+		compareBatchToExpectedDirect(t, <-out, []string{"moved.jpeg"})
+		if a.counts != (eventCounter{}) {
+			t.Fatalf("counts after scan: %+v", a.counts)
+		}
+	})
+}
+
+func TestDirectoryCollapsePreservesOtherCounts(t *testing.T) {
+	a := newAggregator(t.Context(), defaultFolderCfg.Copy())
+	first := time.Now()
+	a.aggregateEvent(fs.Event{Name: "parent/a", Type: fs.Remove}, first)
+	a.aggregateEvent(fs.Event{Name: "parent/sub/b", Type: fs.NonRemove}, first.Add(time.Second))
+	a.aggregateEvent(fs.Event{Name: "other", Type: fs.NonRemove}, first.Add(time.Second))
+	a.aggregateEvent(fs.Event{Name: "parent", Type: fs.NonRemove}, first.Add(2*time.Second))
+	if want := (eventCounter{removes: 1, nonRemoves: 1}); a.counts != want {
+		t.Fatalf("counts after collapse: got %+v, want %+v", a.counts, want)
+	}
+	if e := a.root.events["parent"]; e == nil || e.evType != fs.Mixed || !e.firstModTime.Equal(first) {
+		t.Fatalf("expected mixed event with oldest child timestamp, got %+v", e)
+	}
+
+	a.aggregateEvent(fs.Event{Name: ".", Type: fs.NonRemove}, first.Add(3*time.Second))
+	if want := (eventCounter{removes: 1}); a.counts != want {
+		t.Fatalf("counts after root collapse: got %+v, want %+v", a.counts, want)
+	}
+	if e := a.root.events["."]; e == nil || e.evType != fs.Mixed || !e.firstModTime.Equal(first) {
+		t.Fatalf("expected mixed root event with oldest child timestamp, got %+v", e)
+	}
 }
 
 // TestInProgress checks that ignoring files currently edited by Syncthing works

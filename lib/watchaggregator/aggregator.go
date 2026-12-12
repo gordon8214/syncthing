@@ -52,43 +52,20 @@ func (dir *eventDir) childCount() int {
 	return len(dir.events) + len(dir.dirs)
 }
 
-func (dir *eventDir) firstModTime() time.Time {
-	if dir.childCount() == 0 {
-		panic("bug: firstModTime must not be used on empty eventDir")
-	}
-	firstModTime := time.Now()
-	for _, childDir := range dir.dirs {
-		dirTime := childDir.firstModTime()
-		if dirTime.Before(firstModTime) {
-			firstModTime = dirTime
-		}
+// collapseInto folds the entire subtree into one pending scan. Remove each
+// displaced event from its original counter before counting the replacement.
+// Stale non-removal counts would hold renames until the watcher timeout.
+func (dir *eventDir) collapseInto(parent *aggregatedEvent, counts *eventCounter) {
+	for _, child := range dir.dirs {
+		child.collapseInto(parent, counts)
 	}
 	for _, event := range dir.events {
-		if event.firstModTime.Before(firstModTime) {
-			firstModTime = event.firstModTime
+		counts.add(event.evType, -1)
+		parent.evType = parent.evType.Merge(event.evType)
+		if event.firstModTime.Before(parent.firstModTime) {
+			parent.firstModTime = event.firstModTime
 		}
 	}
-	return firstModTime
-}
-
-func (dir *eventDir) eventType() fs.EventType {
-	if dir.childCount() == 0 {
-		panic("bug: eventType must not be used on empty eventDir")
-	}
-	var evType fs.EventType
-	for _, childDir := range dir.dirs {
-		evType |= childDir.eventType()
-		if evType == fs.Mixed {
-			return fs.Mixed
-		}
-	}
-	for _, event := range dir.events {
-		evType |= event.evType
-		if evType == fs.Mixed {
-			return fs.Mixed
-		}
-	}
-	return evType
 }
 
 type aggregator struct {
@@ -193,20 +170,11 @@ func (a *aggregator) newEvent(event fs.Event, inProgress map[string]struct{}) {
 func (a *aggregator) aggregateEvent(event fs.Event, evTime time.Time) {
 	if event.Name == "." || a.counts.total() == maxFiles {
 		l.Debugln(a, "Scan entire folder")
-		firstModTime := evTime
-		if a.root.childCount() != 0 {
-			event.Type = event.Type.Merge(a.root.eventType())
-			firstModTime = a.root.firstModTime()
-		}
-		a.root.dirs = make(map[string]*eventDir)
-		a.root.events = make(map[string]*aggregatedEvent)
-		a.root.events["."] = &aggregatedEvent{
-			firstModTime: firstModTime,
-			lastModTime:  evTime,
-			evType:       event.Type,
-		}
-		a.counts = eventCounter{}
-		a.counts.add(event.Type, 1)
+		scan := &aggregatedEvent{firstModTime: evTime, lastModTime: evTime, evType: event.Type}
+		a.root.collapseInto(scan, &a.counts)
+		a.root = newEventDir()
+		a.root.events["."] = scan
+		a.counts.add(scan.evType, 1)
 		a.resetNotifyTimerIfNeeded()
 		return
 	}
@@ -283,22 +251,14 @@ func (a *aggregator) aggregateEvent(event fs.Event, evTime time.Time) {
 		return
 	}
 
-	firstModTime := evTime
+	scan := &aggregatedEvent{firstModTime: evTime, lastModTime: evTime, evType: event.Type}
 	if ok {
-		firstModTime = childDir.firstModTime()
-		if merged := event.Type.Merge(childDir.eventType()); event.Type != merged {
-			a.counts.add(event.Type, -1)
-			event.Type = merged
-		}
+		childDir.collapseInto(scan, &a.counts)
 		delete(parentDir.dirs, name)
 	}
-	l.Debugf("%v Tracking (type %v): %s", a, event.Type, event.Name)
-	parentDir.events[name] = &aggregatedEvent{
-		firstModTime: firstModTime,
-		lastModTime:  evTime,
-		evType:       event.Type,
-	}
-	a.counts.add(event.Type, 1)
+	l.Debugf("%v Tracking (type %v): %s", a, scan.evType, event.Name)
+	parentDir.events[name] = scan
+	a.counts.add(scan.evType, 1)
 	a.resetNotifyTimerIfNeeded()
 }
 
